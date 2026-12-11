@@ -1,6 +1,7 @@
 package com.trewqchern.myadmissionwar;
 
 import android.content.Context;
+import android.util.LruCache;
 import android.webkit.WebResourceResponse;
 
 import java.io.BufferedInputStream;
@@ -23,18 +24,39 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.GZIPInputStream;
 
 public class OfflineCacheManager {
-    private static final int CONNECT_TIMEOUT_MS = 12000;
-    private static final int READ_TIMEOUT_MS = 20000;
-    private static final int MAX_FILE_BYTES = 18 * 1024 * 1024; // 18 MB cap per asset
+    private static final int CONNECT_TIMEOUT_MS = 10000;
+    private static final int READ_TIMEOUT_MS = 18000;
+    private static final int MAX_FILE_BYTES = 18 * 1024 * 1024;
+    private static final long REVALIDATE_COOLDOWN_MS = 2 * 60 * 1000L; // 2 min per URL
+
+    private static class MemEntry {
+        final byte[] data;
+        final String mime;
+        final String charset;
+        MemEntry(byte[] data, String mime, String charset) {
+            this.data = data;
+            this.mime = mime;
+            this.charset = charset;
+        }
+    }
 
     private final File cacheDir;
     private final ConcurrentHashMap<String, Object> locks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> lastCheckedAt = new ConcurrentHashMap<>();
+    private final LruCache<String, MemEntry> memCache;
 
     public OfflineCacheManager(Context context) {
         this.cacheDir = new File(context.getFilesDir(), "offline_cache");
         if (!cacheDir.exists()) {
             cacheDir.mkdirs();
         }
+        // 8 MB in-memory LRU cache for instant (<1ms) asset & page loads
+        this.memCache = new LruCache<String, MemEntry>(8 * 1024 * 1024) {
+            @Override
+            protected int sizeOf(String key, MemEntry value) {
+                return value.data.length;
+            }
+        };
     }
 
     private Object lockFor(String hash) {
@@ -52,7 +74,6 @@ public class OfflineCacheManager {
         String u = rawUrl.trim();
         int hashIdx = u.indexOf('#');
         if (hashIdx >= 0) u = u.substring(0, hashIdx);
-        // Normalize trailing /index.html to /
         if (u.endsWith("/index.html")) {
             u = u.substring(0, u.length() - "index.html".length());
         }
@@ -73,26 +94,29 @@ public class OfflineCacheManager {
         }
     }
 
-    public boolean hasCached(String rawUrl) {
+    public boolean shouldRevalidate(String rawUrl) {
         String norm = normalizeUrl(rawUrl);
-        if (norm.isEmpty()) return false;
-        String h = sha256(norm);
-        File bin = new File(cacheDir, h + ".bin");
-        if (bin.exists() && bin.length() > 0) return true;
-        // Also check with/without trailing slash for directory URLs
-        String alt = norm.endsWith("/") ? norm.substring(0, norm.length() - 1) : (norm + "/");
-        File altBin = new File(cacheDir, sha256(alt) + ".bin");
-        return altBin.exists() && altBin.length() > 0;
+        Long prev = lastCheckedAt.get(norm);
+        long now = System.currentTimeMillis();
+        if (prev != null && (now - prev) < REVALIDATE_COOLDOWN_MS) return false;
+        lastCheckedAt.put(norm, now);
+        return true;
+    }
+
+    public boolean hasCached(String rawUrl) {
+        return resolveExistingHash(rawUrl) != null;
     }
 
     private String resolveExistingHash(String rawUrl) {
         String norm = normalizeUrl(rawUrl);
         if (norm.isEmpty()) return null;
         String h = sha256(norm);
+        if (memCache.get(h) != null) return h;
         File bin = new File(cacheDir, h + ".bin");
         if (bin.exists() && bin.length() > 0) return h;
         String alt = norm.endsWith("/") ? norm.substring(0, norm.length() - 1) : (norm + "/");
         String ah = sha256(alt);
+        if (memCache.get(ah) != null) return ah;
         File altBin = new File(cacheDir, ah + ".bin");
         if (altBin.exists() && altBin.length() > 0) return ah;
         return null;
@@ -101,47 +125,60 @@ public class OfflineCacheManager {
     public WebResourceResponse getCachedResponse(String rawUrl) {
         String h = resolveExistingHash(rawUrl);
         if (h == null) return null;
-        synchronized (lockFor(h)) {
-            File bin = new File(cacheDir, h + ".bin");
-            File metaFile = new File(cacheDir, h + ".meta");
-            if (!bin.exists() || bin.length() == 0) return null;
-            try {
-                byte[] data = readFileBytes(bin);
-                if (data.length == 0) return null;
 
-                String mime = guessMime(rawUrl);
-                String charset = isTextMime(mime) ? "UTF-8" : null;
-                if (metaFile.exists()) {
-                    Properties props = new Properties();
-                    try (FileInputStream fis = new FileInputStream(metaFile)) {
-                        props.load(fis);
+        // Fast path: serve straight from RAM LRU cache (<1ms)
+        MemEntry entry = memCache.get(h);
+        if (entry == null) {
+            synchronized (lockFor(h)) {
+                entry = memCache.get(h);
+                if (entry == null) {
+                    File bin = new File(cacheDir, h + ".bin");
+                    File metaFile = new File(cacheDir, h + ".meta");
+                    if (!bin.exists() || bin.length() == 0) return null;
+                    try {
+                        byte[] data = readFileBytes(bin);
+                        if (data.length == 0) return null;
+                        String mime = guessMime(rawUrl);
+                        String charset = isTextMime(mime) ? "UTF-8" : null;
+                        if (metaFile.exists()) {
+                            Properties props = new Properties();
+                            try (FileInputStream fis = new FileInputStream(metaFile)) {
+                                props.load(fis);
+                            }
+                            String savedMime = props.getProperty("mime", "");
+                            String savedCharset = props.getProperty("charset", "");
+                            if (!savedMime.isEmpty()) mime = savedMime;
+                            if (!savedCharset.isEmpty()) charset = savedCharset;
+                        }
+                        entry = new MemEntry(data, mime, charset);
+                        if (data.length <= 2 * 1024 * 1024) {
+                            memCache.put(h, entry);
+                        }
+                    } catch (Exception e) {
+                        return null;
                     }
-                    String savedMime = props.getProperty("mime", "");
-                    String savedCharset = props.getProperty("charset", "");
-                    if (!savedMime.isEmpty()) mime = savedMime;
-                    if (!savedCharset.isEmpty()) charset = savedCharset;
                 }
-
-                Map<String, String> headers = new HashMap<>();
-                headers.put("Access-Control-Allow-Origin", "*");
-                headers.put("Cache-Control", "no-cache");
-                return new WebResourceResponse(
-                    mime,
-                    charset,
-                    200,
-                    "OK",
-                    headers,
-                    new ByteArrayInputStream(data)
-                );
-            } catch (Exception e) {
-                return null;
             }
         }
+
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Access-Control-Allow-Origin", "*");
+        headers.put("Cache-Control", "no-cache");
+        return new WebResourceResponse(
+            entry.mime,
+            entry.charset,
+            200,
+            "OK",
+            headers,
+            new ByteArrayInputStream(entry.data)
+        );
     }
 
     public String getCachedText(String rawUrl) {
         String h = resolveExistingHash(rawUrl);
         if (h == null) return null;
+        MemEntry mem = memCache.get(h);
+        if (mem != null) return new String(mem.data, StandardCharsets.UTF_8);
         synchronized (lockFor(h)) {
             File bin = new File(cacheDir, h + ".bin");
             if (!bin.exists() || bin.length() == 0) return null;
@@ -154,8 +191,8 @@ public class OfflineCacheManager {
     }
 
     /**
-     * Fetches URL with conditional ETag/If-Modified-Since and saves atomically.
-     * Returns true if fetched or 304 Not Modified (validly cached), false on failure.
+     * Conditional ETag/If-Modified-Since fetch with atomic write & RAM cache update.
+     * No blocking fsync() for fast flash performance on Android 10.
      */
     public boolean fetchAndCache(String rawUrl, boolean forceRefresh) {
         String norm = normalizeUrl(rawUrl);
@@ -184,7 +221,7 @@ public class OfflineCacheManager {
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10; Mobile) MyAdmissionWar/1.1");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36");
             conn.setRequestProperty("Accept-Encoding", "gzip");
             if (savedEtag != null && !savedEtag.isEmpty()) {
                 conn.setRequestProperty("If-None-Match", savedEtag);
@@ -193,6 +230,7 @@ public class OfflineCacheManager {
             }
 
             int code = conn.getResponseCode();
+            lastCheckedAt.put(norm, System.currentTimeMillis());
             if (code == HttpURLConnection.HTTP_NOT_MODIFIED && bin.exists() && bin.length() > 0) {
                 return true;
             }
@@ -215,15 +253,15 @@ public class OfflineCacheManager {
             byte[] bytes = readStreamBounded(stream, MAX_FILE_BYTES);
             stream.close();
 
-            if (bytes == null || bytes.length == 0) {
-                return false;
-            }
+            if (bytes == null || bytes.length == 0) return false;
+
+            // Sanity guard: don't poison HTML cache with tiny empty/error responses
+            if ("text/html".equals(mime) && bytes.length < 40) return false;
 
             synchronized (lockFor(h)) {
                 File tmpBin = new File(cacheDir, h + ".bin.tmp");
                 try (FileOutputStream fos = new FileOutputStream(tmpBin)) {
                     fos.write(bytes);
-                    fos.getFD().sync();
                 }
                 if (bin.exists()) bin.delete();
                 if (!tmpBin.renameTo(bin)) {
@@ -248,6 +286,12 @@ public class OfflineCacheManager {
                     copyFile(tmpMeta, metaFile);
                     tmpMeta.delete();
                 }
+
+                if (bytes.length <= 2 * 1024 * 1024) {
+                    memCache.put(h, new MemEntry(bytes, mime, charset));
+                } else {
+                    memCache.remove(h);
+                }
             }
             return true;
         } catch (Exception e) {
@@ -267,7 +311,19 @@ public class OfflineCacheManager {
         return n;
     }
 
+    public long getCachedTotalBytes() {
+        File[] files = cacheDir.listFiles();
+        if (files == null) return 0;
+        long total = 0;
+        for (File f : files) {
+            if (f.getName().endsWith(".bin")) total += f.length();
+        }
+        return total;
+    }
+
     public void clearAll() {
+        memCache.evictAll();
+        lastCheckedAt.clear();
         File[] files = cacheDir.listFiles();
         if (files == null) return;
         for (File f : files) {
@@ -283,7 +339,7 @@ public class OfflineCacheManager {
     private static byte[] readFileBytes(File f) throws IOException {
         try (FileInputStream fis = new FileInputStream(f);
              ByteArrayOutputStream bos = new ByteArrayOutputStream((int) Math.min(f.length(), 1024 * 1024))) {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[32768];
             int n;
             while ((n = fis.read(buf)) != -1) {
                 bos.write(buf, 0, n);
@@ -294,7 +350,7 @@ public class OfflineCacheManager {
 
     private static byte[] readStreamBounded(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream(32768);
-        byte[] buf = new byte[16384];
+        byte[] buf = new byte[32768];
         int total = 0;
         int n;
         while ((n = in.read(buf)) != -1) {
@@ -308,7 +364,7 @@ public class OfflineCacheManager {
     private static void copyFile(File src, File dst) throws IOException {
         try (FileInputStream fis = new FileInputStream(src);
              FileOutputStream fos = new FileOutputStream(dst)) {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[32768];
             int n;
             while ((n = fis.read(buf)) != -1) fos.write(buf, 0, n);
         }
