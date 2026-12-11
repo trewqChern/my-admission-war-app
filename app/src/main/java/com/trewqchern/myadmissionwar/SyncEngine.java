@@ -13,9 +13,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -35,10 +37,21 @@ public class SyncEngine {
         void onComplete(int okCount, int totalCount, boolean hadError);
     }
 
+    public static class AppShortcut {
+        public final String title;
+        public final String url;
+        public AppShortcut(String title, String url) {
+            this.title = title;
+            this.url = url;
+        }
+    }
+
     private final OfflineCacheManager cache;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final ExecutorService workerPool = Executors.newFixedThreadPool(4);
+    private final ExecutorService workerPool = Executors.newFixedThreadPool(6);
+    private final ExecutorService bgRevalidatePool = Executors.newFixedThreadPool(2);
     private final Set<String> knownHosts = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<String> inFlightReval = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     public SyncEngine(OfflineCacheManager cache) {
         this.cache = cache;
@@ -70,9 +83,27 @@ public class SyncEngine {
         return knownHosts.contains(h);
     }
 
+    /**
+     * Stale-While-Revalidate background refresh (throttled per URL, deduplicated).
+     */
+    public void revalidateInBackground(final String rawUrl) {
+        if (rawUrl == null || !rawUrl.startsWith("https://")) return;
+        if (rawUrl.toLowerCase(Locale.US).contains("/api/")) return;
+        final String norm = OfflineCacheManager.normalizeUrl(rawUrl);
+        if (!cache.shouldRevalidate(norm)) return;
+        if (!inFlightReval.add(norm)) return;
+        bgRevalidatePool.execute(() -> {
+            try {
+                cache.fetchAndCache(norm, false);
+            } finally {
+                inFlightReval.remove(norm);
+            }
+        });
+    }
+
     public void cacheSingleUrlAsync(final String url) {
         if (url == null || !url.startsWith("https://") || url.toLowerCase(Locale.US).contains("/api/")) return;
-        workerPool.execute(() -> {
+        bgRevalidatePool.execute(() -> {
             boolean ok = cache.fetchAndCache(url, false);
             if (ok) {
                 String text = cache.getCachedText(url);
@@ -87,13 +118,46 @@ public class SyncEngine {
         });
     }
 
+    /**
+     * Extracts Quick Switcher shortcuts directly from cached Hub HTML + custom links.
+     */
+    public List<AppShortcut> getQuickShortcuts(Map<String, String> customTitleByUrl) {
+        List<AppShortcut> list = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        list.add(new AppShortcut("My Admission War (Hub)", HUB_URL));
+        seen.add(OfflineCacheManager.normalizeUrl(HUB_URL));
+
+        String hubHtml = cache.getCachedText(HUB_URL);
+        if (hubHtml != null) {
+            Pattern p = Pattern.compile("title\\s*:\\s*(['\"])(.*?)\\1[\\s\\S]{0,420}?url\\s*:\\s*['\"](https://[^'\"]+)['\"]");
+            Matcher m = p.matcher(hubHtml);
+            while (m.find()) {
+                String t = m.group(2).trim();
+                String u = OfflineCacheManager.normalizeUrl(m.group(3));
+                registerAllowedUrl(u);
+                if (seen.add(u)) {
+                    list.add(new AppShortcut(t, u));
+                }
+            }
+        }
+        if (customTitleByUrl != null) {
+            for (Map.Entry<String, String> e : customTitleByUrl.entrySet()) {
+                String u = OfflineCacheManager.normalizeUrl(e.getKey());
+                registerAllowedUrl(u);
+                if (seen.add(u)) {
+                    list.add(new AppShortcut(e.getValue(), u));
+                }
+            }
+        }
+        return list;
+    }
+
     public void syncAll(final Set<String> customUrls, final boolean forceRefresh, final Callback cb) {
         if (!running.compareAndSet(false, true)) return;
         workerPool.execute(() -> {
             try {
-                if (cb != null) cb.onProgress(0, 1, "Discovering sites...");
+                if (cb != null) cb.onProgress(0, 1, "Discovering...");
 
-                // 1. Always fetch hub launchpad first
                 boolean hubOk = cache.fetchAndCache(HUB_URL, forceRefresh);
                 String hubHtml = cache.getCachedText(HUB_URL);
                 if (hubHtml == null || hubHtml.isEmpty()) {
@@ -102,7 +166,6 @@ public class SyncEngine {
                     return;
                 }
 
-                // 2. Dynamically discover ALL linked sites (CORE_PROJECTS + sublinks + custom user links on ANY domain)
                 Set<String> urlsToCache = new LinkedHashSet<>();
                 Set<String> githubRepos = new LinkedHashSet<>();
                 githubRepos.add("trewqChern.github.io");
@@ -119,18 +182,27 @@ public class SyncEngine {
                     }
                 }
 
-                // 3. Query GitHub Trees API for trewqChern.github.io & linked repos to cache lazy-loaded JSON/JS/CSS/HTML
-                for (String repoName : new ArrayList<>(githubRepos)) {
-                    discoverRepoPagesFiles(repoName, urlsToCache);
+                // Parallel GitHub Trees API discovery
+                List<Future<?>> repoFutures = new ArrayList<>();
+                for (final String repoName : new ArrayList<>(githubRepos)) {
+                    repoFutures.add(workerPool.submit(() -> {
+                        Set<String> found = new LinkedHashSet<>();
+                        discoverRepoPagesFiles(repoName, found);
+                        synchronized (urlsToCache) {
+                            urlsToCache.addAll(found);
+                        }
+                    }));
+                }
+                for (Future<?> rf : repoFutures) {
+                    try { rf.get(); } catch (Exception ignored) {}
                 }
 
-                // 4. First pass: fetch all discovered pages & repo files
                 List<String> firstPass = new ArrayList<>(urlsToCache);
                 AtomicInteger done = new AtomicInteger(0);
                 AtomicInteger ok = new AtomicInteger(hubOk ? 1 : 0);
                 final int firstTotal = firstPass.size() + 1;
                 int total = firstTotal;
-                if (cb != null) cb.onProgress(1, firstTotal, "Syncing " + firstPass.size() + " files...");
+                if (cb != null) cb.onProgress(1, firstTotal, "1/" + firstTotal);
 
                 Set<String> extraAssets = new LinkedHashSet<>();
                 List<Future<?>> futures = new ArrayList<>();
@@ -149,34 +221,69 @@ public class SyncEngine {
                                         extraAssets.addAll(localAssets);
                                     }
                                 }
+                            } else if (lower.startsWith("https://fonts.googleapis.com/css")) {
+                                String cssText = cache.getCachedText(target);
+                                if (cssText != null) {
+                                    Set<String> fontUrls = new LinkedHashSet<>();
+                                    extractFontUrlsFromCss(cssText, fontUrls);
+                                    synchronized (extraAssets) {
+                                        extraAssets.addAll(fontUrls);
+                                    }
+                                }
                             }
                         }
                         int d = done.incrementAndGet() + 1;
-                        if (cb != null) cb.onProgress(d, firstTotal, "Sync " + d + "/" + firstTotal);
+                        if (cb != null) cb.onProgress(d, firstTotal, d + "/" + firstTotal);
                     }));
                 }
                 for (Future<?> f : futures) {
                     try { f.get(); } catch (Exception ignored) {}
                 }
 
-                // 5. Second pass: cache any newly discovered relative/absolute JS, CSS, JSON, image, or CDN assets
                 extraAssets.removeAll(urlsToCache);
                 if (!extraAssets.isEmpty()) {
                     List<String> secondPass = new ArrayList<>(extraAssets);
                     final int grandTotal = total + secondPass.size();
+                    Set<String> fontPass = new LinkedHashSet<>();
                     List<Future<?>> f2 = new ArrayList<>();
                     for (final String assetUrl : secondPass) {
                         f2.add(workerPool.submit(() -> {
                             boolean res = cache.fetchAndCache(assetUrl, forceRefresh);
-                            if (res) ok.incrementAndGet();
+                            if (res) {
+                                ok.incrementAndGet();
+                                if (assetUrl.toLowerCase(Locale.US).startsWith("https://fonts.googleapis.com/css")) {
+                                    String css = cache.getCachedText(assetUrl);
+                                    if (css != null) {
+                                        Set<String> fonts = new LinkedHashSet<>();
+                                        extractFontUrlsFromCss(css, fonts);
+                                        synchronized (fontPass) { fontPass.addAll(fonts); }
+                                    }
+                                }
+                            }
                             int d = done.incrementAndGet() + 1;
-                            if (cb != null) cb.onProgress(d, grandTotal, "Assets " + d + "/" + grandTotal);
+                            if (cb != null) cb.onProgress(d, grandTotal, d + "/" + grandTotal);
                         }));
                     }
                     for (Future<?> f : f2) {
                         try { f.get(); } catch (Exception ignored) {}
                     }
                     total = grandTotal;
+
+                    // Cache actual .woff2 font binaries for crisp offline rendering
+                    fontPass.removeAll(urlsToCache);
+                    fontPass.removeAll(extraAssets);
+                    if (!fontPass.isEmpty()) {
+                        List<Future<?>> f3 = new ArrayList<>();
+                        for (final String fu : fontPass) {
+                            f3.add(workerPool.submit(() -> {
+                                if (cache.fetchAndCache(fu, forceRefresh)) ok.incrementAndGet();
+                            }));
+                        }
+                        for (Future<?> f : f3) {
+                            try { f.get(); } catch (Exception ignored) {}
+                        }
+                        total += fontPass.size();
+                    }
                 }
 
                 running.set(false);
@@ -189,7 +296,6 @@ public class SyncEngine {
     }
 
     private void extractHubUrls(String html, Set<String> outUrls, Set<String> outRepos) {
-        // 1. Capture ALL url: 'https://...' fields in CORE_PROJECTS and sublinks (works for ANY domain!)
         Pattern projUrlPat = Pattern.compile("url\\s*:\\s*['\"](https://[^'\"]+)['\"]");
         Matcher pm = projUrlPat.matcher(html);
         while (pm.find()) {
@@ -200,7 +306,6 @@ public class SyncEngine {
             }
         }
 
-        // 2. Capture GitHub Pages, Workers, CDN, and linked trewqChern repos anywhere in hub HTML
         Pattern urlPat = Pattern.compile("https://[a-zA-Z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+");
         Matcher m = urlPat.matcher(html);
         while (m.find()) {
@@ -228,8 +333,15 @@ public class SyncEngine {
         }
     }
 
+    private static void extractFontUrlsFromCss(String css, Set<String> outFonts) {
+        Pattern p = Pattern.compile("url\\((['\"]?)(https://fonts\\.gstatic\\.com/[^'\"\\)]+)\\1\\)");
+        Matcher m = p.matcher(css);
+        while (m.find()) {
+            outFonts.add(m.group(2));
+        }
+    }
+
     private static void extractPageAssets(String html, String pageUrl, Set<String> outAssets) {
-        // Resolve <script src="...">, <link href="...">, and <img src="..."> (both relative and absolute!)
         Pattern tagAttrPat = Pattern.compile("(?:src|href)\\s*=\\s*['\"]([^'\"#]+)['\"]", Pattern.CASE_INSENSITIVE);
         Matcher m = tagAttrPat.matcher(html);
         URL base = null;
@@ -247,7 +359,6 @@ public class SyncEngine {
                 String lower = full.toLowerCase(Locale.US);
                 if (lower.contains("/api/")) continue;
 
-                // Cache static assets (JS, CSS, JSON, fonts, icons, images) and CDNs
                 boolean isCdn = lower.startsWith("https://cdn.tailwindcss.com")
                     || lower.startsWith("https://fonts.googleapis.com/css")
                     || lower.startsWith("https://fonts.gstatic.com/s")
@@ -272,15 +383,15 @@ public class SyncEngine {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(apiUrl).openConnection();
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(12000);
-            conn.setRequestProperty("User-Agent", "MyAdmissionWar-Android/1.2");
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("User-Agent", "MyAdmissionWar-Android/2.0");
             conn.setRequestProperty("Accept", "application/vnd.github.v3+json");
             if (conn.getResponseCode() != 200) return;
 
             InputStream in = new BufferedInputStream(conn.getInputStream());
             ByteArrayOutputStream bos = new ByteArrayOutputStream(32768);
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[16384];
             int n;
             while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
             in.close();

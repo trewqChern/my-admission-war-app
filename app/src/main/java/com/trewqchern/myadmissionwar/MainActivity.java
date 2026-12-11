@@ -1,6 +1,7 @@
 package com.trewqchern.myadmissionwar;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -19,7 +20,9 @@ import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -30,6 +33,7 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -38,29 +42,43 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private static final String PREFS_NAME = "maw_app_prefs";
     private static final String KEY_CUSTOM_URLS = "custom_urls_json";
+    private static final String KEY_KEEP_AWAKE = "keep_awake";
+    private static final String KEY_LAST_SYNC = "last_full_sync_ms";
+    private static final long AUTO_SYNC_INTERVAL_MS = 15 * 60 * 1000L; // 15 min throttle
+    private static final int FILE_CHOOSER_REQ = 4201;
 
+    private LinearLayout topBar;
     private WebView webView;
     private ProgressBar progressBar;
     private TextView statusDot;
     private TextView titleView;
     private Button btnSync;
+    private Button btnExitFullscreen;
     private LinearLayout errorOverlay;
     private TextView errorMsgView;
 
     private OfflineCacheManager cacheManager;
     private SyncEngine syncEngine;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Set<String> customUrls = Collections.synchronizedSet(new LinkedHashSet<>());
+    private final Map<String, String> customTitleByUrl = Collections.synchronizedMap(new LinkedHashMap<>());
+    private final AtomicBoolean bypassCacheNextLoad = new AtomicBoolean(false);
     private boolean autoSyncScheduled = false;
+    private boolean isFullscreen = false;
+    private boolean keepAwake = true;
     private String lastRequestedUrl = SyncEngine.HUB_URL;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private ValueCallback<Uri[]> fileUploadCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,42 +86,56 @@ public class MainActivity extends Activity {
 
         cacheManager = new OfflineCacheManager(this);
         syncEngine = new SyncEngine(cacheManager);
-        loadSavedCustomUrls();
+        loadSavedPrefs();
+        applyKeepAwake();
 
         buildUi();
         setupWebView();
         registerNetworkMonitor();
 
+        // Instant load from RAM/disk cache if available, else live online
         webView.loadUrl(SyncEngine.HUB_URL);
     }
 
-    private void loadSavedCustomUrls() {
+    private void loadSavedPrefs() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        keepAwake = prefs.getBoolean(KEY_KEEP_AWAKE, true);
         String raw = prefs.getString(KEY_CUSTOM_URLS, "[]");
         parseAndRegisterCustomUrls(raw, false);
+    }
+
+    private void applyKeepAwake() {
+        if (keepAwake) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
     }
 
     private void parseAndRegisterCustomUrls(String jsonStr, boolean persist) {
         if (jsonStr == null || jsonStr.isEmpty()) return;
         try {
             JSONArray arr = new JSONArray(jsonStr);
-            Set<String> fresh = new LinkedHashSet<>();
+            Map<String, String> fresh = new LinkedHashMap<>();
             for (int i = 0; i < arr.length(); i++) {
                 Object item = arr.opt(i);
                 String u = null;
+                String t = null;
                 if (item instanceof JSONObject) {
-                    u = ((JSONObject) item).optString("url", "");
+                    JSONObject obj = (JSONObject) item;
+                    u = obj.optString("url", "");
+                    t = obj.optString("title", "");
                 } else if (item instanceof String) {
                     u = (String) item;
                 }
                 if (u != null && u.startsWith("https://")) {
                     String norm = OfflineCacheManager.normalizeUrl(u);
-                    fresh.add(norm);
+                    fresh.put(norm, (t != null && !t.isEmpty()) ? t : norm);
                     syncEngine.registerAllowedUrl(norm);
                 }
             }
-            customUrls.clear();
-            customUrls.addAll(fresh);
+            customTitleByUrl.clear();
+            customTitleByUrl.putAll(fresh);
             if (persist) {
                 getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
@@ -118,7 +150,7 @@ public class MainActivity extends Activity {
         public void updateCustomLinks(String jsonStr) {
             parseAndRegisterCustomUrls(jsonStr, true);
             if (isOnline()) {
-                for (String u : new LinkedHashSet<>(customUrls)) {
+                for (String u : new LinkedHashSet<>(customTitleByUrl.keySet())) {
                     if (!cacheManager.hasCached(u)) {
                         syncEngine.cacheSingleUrlAsync(u);
                     }
@@ -141,22 +173,17 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
 
-        LinearLayout topBar = new LinearLayout(this);
+        topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(Color.parseColor("#090A0E"));
-        topBar.setPadding(dp(8), dp(4), dp(8), dp(4));
+        topBar.setPadding(dp(6), dp(4), dp(6), dp(4));
         topBar.setLayoutParams(new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
 
         Button btnBack = makeBarButton("←");
         btnBack.setOnClickListener(v -> {
             if (webView.canGoBack()) webView.goBack();
-        });
-
-        Button btnFwd = makeBarButton("→");
-        btnFwd.setOnClickListener(v -> {
-            if (webView.canGoForward()) webView.goForward();
         });
 
         Button btnHome = makeBarButton("⌂");
@@ -168,24 +195,26 @@ public class MainActivity extends Activity {
         statusDot = new TextView(this);
         statusDot.setText("●");
         statusDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        statusDot.setPadding(dp(6), 0, dp(4), 0);
+        statusDot.setPadding(dp(4), 0, dp(4), 0);
 
+        // Tap title to open Quick App Switcher!
         titleView = new TextView(this);
-        titleView.setText("My Admission War");
+        titleView.setText("My Admission War ▾");
         titleView.setTextColor(Color.parseColor("#F4F4F5"));
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setSingleLine(true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        titleLp.setMargins(dp(2), 0, dp(6), 0);
+        titleLp.setMargins(dp(2), 0, dp(4), 0);
         titleView.setLayoutParams(titleLp);
+        titleView.setOnClickListener(v -> showQuickSwitcher());
 
         btnSync = new Button(this);
         btnSync.setText("Sync");
         btnSync.setAllCaps(false);
         btnSync.setTextColor(Color.parseColor("#E4E4E7"));
-        btnSync.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        btnSync.setPadding(dp(10), dp(4), dp(10), dp(4));
+        btnSync.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        btnSync.setPadding(dp(9), dp(4), dp(9), dp(4));
         btnSync.setMinHeight(0);
         btnSync.setMinimumHeight(0);
         btnSync.setMinWidth(0);
@@ -198,24 +227,31 @@ public class MainActivity extends Activity {
         btnSync.setOnClickListener(v -> triggerSync(false, true));
         btnSync.setOnLongClickListener(v -> {
             cacheManager.clearAll();
-            Toast.makeText(this, "Offline cache cleared. Re-syncing...", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Cache cleared. Re-syncing...", Toast.LENGTH_SHORT).show();
             triggerSync(true, true);
             return true;
         });
 
+        Button btnFull = makeBarButton("⛶");
+        btnFull.setOnClickListener(v -> setFullscreenMode(true));
+
+        Button btnMenu = makeBarButton("⋮");
+        btnMenu.setOnClickListener(this::showOverflowMenu);
+
         topBar.addView(btnBack);
-        topBar.addView(btnFwd);
         topBar.addView(btnHome);
         topBar.addView(statusDot);
         topBar.addView(titleView);
         topBar.addView(btnSync);
+        topBar.addView(btnFull);
+        topBar.addView(btnMenu);
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setProgress(0);
         progressBar.setVisibility(View.GONE);
         progressBar.setLayoutParams(new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(3)));
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(2)));
 
         FrameLayout contentFrame = new FrameLayout(this);
         contentFrame.setLayoutParams(new LinearLayout.LayoutParams(
@@ -224,8 +260,32 @@ public class MainActivity extends Activity {
 
         webView = new WebView(this);
         webView.setBackgroundColor(Color.BLACK);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         webView.setLayoutParams(new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Subtle floating Exit Fullscreen pill (bottom-right)
+        btnExitFullscreen = new Button(this);
+        btnExitFullscreen.setText("✕ Bar");
+        btnExitFullscreen.setAllCaps(false);
+        btnExitFullscreen.setTextColor(Color.parseColor("#E4E4E7"));
+        btnExitFullscreen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        btnExitFullscreen.setPadding(dp(10), dp(4), dp(10), dp(4));
+        btnExitFullscreen.setMinHeight(0);
+        btnExitFullscreen.setMinimumHeight(0);
+        btnExitFullscreen.setMinWidth(0);
+        btnExitFullscreen.setMinimumWidth(0);
+        GradientDrawable exitBg = new GradientDrawable();
+        exitBg.setColor(Color.parseColor("#CC111318"));
+        exitBg.setCornerRadius(dp(16));
+        exitBg.setStroke(dp(1), Color.parseColor("#44FFFFFF"));
+        btnExitFullscreen.setBackground(exitBg);
+        btnExitFullscreen.setVisibility(View.GONE);
+        FrameLayout.LayoutParams exitLp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
+        exitLp.setMargins(0, 0, dp(12), dp(14));
+        btnExitFullscreen.setLayoutParams(exitLp);
+        btnExitFullscreen.setOnClickListener(v -> setFullscreenMode(false));
 
         errorOverlay = new LinearLayout(this);
         errorOverlay.setOrientation(LinearLayout.VERTICAL);
@@ -244,7 +304,7 @@ public class MainActivity extends Activity {
         errTitle.setGravity(Gravity.CENTER);
 
         errorMsgView = new TextView(this);
-        errorMsgView.setText("Connect to the internet once and tap Sync to cache all Admission War sites for offline use.");
+        errorMsgView.setText("Connect to the internet once and tap Sync to save all sites offline.");
         errorMsgView.setTextColor(Color.parseColor("#A1A1AA"));
         errorMsgView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         errorMsgView.setGravity(Gravity.CENTER);
@@ -288,12 +348,88 @@ public class MainActivity extends Activity {
 
         contentFrame.addView(webView);
         contentFrame.addView(errorOverlay);
+        contentFrame.addView(btnExitFullscreen);
 
         root.addView(topBar);
         root.addView(progressBar);
         root.addView(contentFrame);
         setContentView(root);
         updateOnlineIndicator();
+    }
+
+    private void showQuickSwitcher() {
+        List<SyncEngine.AppShortcut> shortcuts = syncEngine.getQuickShortcuts(customTitleByUrl);
+        String[] labels = new String[shortcuts.size()];
+        for (int i = 0; i < shortcuts.size(); i++) {
+            labels[i] = shortcuts.get(i).title;
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Quick Switch App")
+            .setItems(labels, (dialog, which) -> {
+                hideErrorOverlay();
+                webView.loadUrl(shortcuts.get(which).url);
+            })
+            .show();
+    }
+
+    private void showOverflowMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        menu.getMenu().add(0, 1, 0, "Quick Switch App");
+        menu.getMenu().add(0, 2, 1, "Reload Live (Fresh)");
+        menu.getMenu().add(0, 3, 2, keepAwake ? "✓ Keep Screen Awake" : "Keep Screen Awake");
+        menu.getMenu().add(0, 4, 3, isFullscreen ? "Exit Fullscreen" : "Fullscreen Study Mode");
+        long mbTenths = (cacheManager.getCachedTotalBytes() * 10L) / (1024L * 1024L);
+        String sizeStr = (mbTenths / 10) + "." + (mbTenths % 10) + " MB";
+        menu.getMenu().add(0, 5, 4, "Cache Info (" + cacheManager.getCachedFileCount() + " files • " + sizeStr + ")");
+        menu.getMenu().add(0, 6, 5, "Clear Offline Cache & Re-sync");
+        menu.setOnMenuItemClickListener(item -> {
+            int id = item.getItemId();
+            if (id == 1) {
+                showQuickSwitcher();
+            } else if (id == 2) {
+                if (isOnline()) {
+                    bypassCacheNextLoad.set(true);
+                    webView.reload();
+                    Toast.makeText(this, "Reloading live...", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "Offline — showing cached page", Toast.LENGTH_SHORT).show();
+                }
+            } else if (id == 3) {
+                keepAwake = !keepAwake;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean(KEY_KEEP_AWAKE, keepAwake).apply();
+                applyKeepAwake();
+                Toast.makeText(this, keepAwake ? "Screen will stay awake while studying" : "Normal screen timeout restored", Toast.LENGTH_SHORT).show();
+            } else if (id == 4) {
+                setFullscreenMode(!isFullscreen);
+            } else if (id == 5) {
+                Toast.makeText(this, cacheManager.getCachedFileCount() + " files cached (" + sizeStr + ")", Toast.LENGTH_LONG).show();
+            } else if (id == 6) {
+                cacheManager.clearAll();
+                Toast.makeText(this, "Cache cleared. Re-syncing...", Toast.LENGTH_SHORT).show();
+                triggerSync(true, true);
+            }
+            return true;
+        });
+        menu.show();
+    }
+
+    private void setFullscreenMode(boolean enable) {
+        isFullscreen = enable;
+        topBar.setVisibility(enable ? View.GONE : View.VISIBLE);
+        btnExitFullscreen.setVisibility(enable ? View.VISIBLE : View.GONE);
+        View decor = getWindow().getDecorView();
+        if (enable) {
+            decor.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            );
+        } else {
+            decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+        }
     }
 
     private Button makeBarButton(String label) {
@@ -303,11 +439,11 @@ public class MainActivity extends Activity {
         b.setTextColor(Color.parseColor("#D4D4D8"));
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         b.setBackgroundColor(Color.TRANSPARENT);
-        b.setPadding(dp(8), dp(2), dp(8), dp(2));
+        b.setPadding(dp(7), dp(2), dp(7), dp(2));
         b.setMinHeight(0);
         b.setMinimumHeight(0);
-        b.setMinWidth(dp(34));
-        b.setMinimumWidth(dp(34));
+        b.setMinWidth(dp(32));
+        b.setMinimumWidth(dp(32));
         return b;
     }
 
@@ -325,6 +461,7 @@ public class MainActivity extends Activity {
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         ws.setJavaScriptCanOpenWindowsAutomatically(false);
+        ws.setSupportMultipleWindows(false);
 
         webView.addJavascriptInterface(new AppJsBridge(), "AdmissionWarApp");
 
@@ -342,7 +479,26 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedTitle(WebView view, String title) {
                 if (title != null && !title.trim().isEmpty() && !title.startsWith("http")) {
-                    titleView.setText(title.trim());
+                    String clean = title.trim();
+                    if (clean.length() > 24) clean = clean.substring(0, 23) + "…";
+                    titleView.setText(clean + " ▾");
+                }
+            }
+
+            // Enables <input type="file"> for JSON Backup Restore inside study apps!
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
+                if (fileUploadCallback != null) {
+                    fileUploadCallback.onReceiveValue(null);
+                }
+                fileUploadCallback = filePathCallback;
+                try {
+                    Intent intent = fileChooserParams.createIntent();
+                    startActivityForResult(intent, FILE_CHOOSER_REQ);
+                    return true;
+                } catch (Exception e) {
+                    fileUploadCallback = null;
+                    return false;
                 }
             }
         });
@@ -354,7 +510,6 @@ public class MainActivity extends Activity {
                 String url = uri.toString();
                 String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
 
-                // Keep all Admission War apps & ANY user-added custom link domains inside WebView!
                 if (syncEngine.isAllowedInAppHost(host) || cacheManager.hasCached(url)) {
                     lastRequestedUrl = url;
                     hideErrorOverlay();
@@ -362,7 +517,6 @@ public class MainActivity extends Activity {
                     return true;
                 }
 
-                // Open GitHub repo pages & non-study external links in system browser
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (Exception ignored) {}
@@ -379,8 +533,8 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 progressBar.setVisibility(View.GONE);
+                bypassCacheNextLoad.set(false);
 
-                // If on hub page, read any custom links saved in localStorage
                 if (url != null && url.startsWith(SyncEngine.HUB_URL)) {
                     view.evaluateJavascript(
                         "(function(){try{return localStorage.getItem('maw_custom_links_v1')||'[]';}catch(e){return '[]';}})();",
@@ -394,13 +548,20 @@ public class MainActivity extends Activity {
                         }
                     );
                 } else if (url != null && url.startsWith("https://") && isOnline()) {
-                    // Auto-cache any visited study page cleanly in the background
-                    syncEngine.cacheSingleUrlAsync(url);
+                    if (!cacheManager.hasCached(url)) {
+                        syncEngine.cacheSingleUrlAsync(url);
+                    }
                 }
 
+                // Smart throttled auto-sync: runs immediately if cache is empty, or every 15 min
                 if (!autoSyncScheduled && isOnline()) {
                     autoSyncScheduled = true;
-                    mainHandler.postDelayed(() -> triggerSync(false, false), 1500);
+                    long lastSync = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong(KEY_LAST_SYNC, 0L);
+                    boolean needsSync = (cacheManager.getCachedFileCount() < 5)
+                        || (System.currentTimeMillis() - lastSync > AUTO_SYNC_INTERVAL_MS);
+                    if (needsSync) {
+                        mainHandler.postDelayed(() -> triggerSync(false, false), 1500);
+                    }
                 }
             }
 
@@ -414,6 +575,13 @@ public class MainActivity extends Activity {
                 }
             }
 
+            /**
+             * INSTANT CACHE-FIRST + STALE-WHILE-REVALIDATE (SWR):
+             * - Live /api/* calls ALWAYS pass straight through to Cloudflare Workers KV / Gemini AI.
+             * - Cached static & app pages serve in <5ms from RAM/disk EVEN WHEN ONLINE,
+             *   while silently revalidating ETag in the background so updates arrive automatically!
+             * - First-ever uncached visit loads natively via Chromium (zero black-screen race).
+             */
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (request == null || !"GET".equalsIgnoreCase(request.getMethod())) {
@@ -423,33 +591,55 @@ public class MainActivity extends Activity {
                 String url = uri.toString();
                 String lower = url.toLowerCase(Locale.US);
 
-                // Never intercept live API endpoints (Cloudflare KV sync, Gemini AI, health)
                 if (lower.contains("/api/") || !lower.startsWith("https://")) {
                     return null;
                 }
 
-                // Online: native Chromium loading for fresh updates & zero black-screen races
-                if (isOnline()) {
+                boolean online = isOnline();
+                if (online && bypassCacheNextLoad.get()) {
+                    syncEngine.revalidateInBackground(url);
                     return null;
                 }
 
-                // Offline: instant in-memory cache serving
-                return cacheManager.getCachedResponse(url);
+                WebResourceResponse cached = cacheManager.getCachedResponse(url);
+                if (cached != null) {
+                    if (online) {
+                        syncEngine.revalidateInBackground(url);
+                    }
+                    return cached;
+                }
+
+                // Not yet cached: let Chromium load natively when online
+                return null;
             }
         });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_CHOOSER_REQ && fileUploadCallback != null) {
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                Uri uri = data.getData();
+                if (uri != null) results = new Uri[]{uri};
+            }
+            fileUploadCallback.onReceiveValue(results);
+            fileUploadCallback = null;
+        }
     }
 
     private void triggerSync(boolean forceRefresh, boolean showToast) {
         if (!isOnline()) {
             if (showToast) {
-                Toast.makeText(this, "Offline — " + cacheManager.getCachedFileCount() + " files cached locally", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Offline — " + cacheManager.getCachedFileCount() + " files cached", Toast.LENGTH_SHORT).show();
             }
             return;
         }
         if (syncEngine.isRunning()) return;
 
-        mainHandler.post(() -> btnSync.setText("Syncing..."));
-        Set<String> customSnapshot = new LinkedHashSet<>(customUrls);
+        mainHandler.post(() -> btnSync.setText("Sync..."));
+        Set<String> customSnapshot = new LinkedHashSet<>(customTitleByUrl.keySet());
         syncEngine.syncAll(customSnapshot, forceRefresh, new SyncEngine.Callback() {
             @Override
             public void onProgress(int done, int total, String message) {
@@ -458,13 +648,17 @@ public class MainActivity extends Activity {
 
             @Override
             public void onComplete(int okCount, int totalCount, boolean hadError) {
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_LAST_SYNC, System.currentTimeMillis())
+                    .apply();
                 mainHandler.post(() -> {
                     btnSync.setText("Sync");
                     updateOnlineIndicator();
                     if (showToast) {
                         String msg = hadError
-                            ? "Sync incomplete (" + okCount + "/" + totalCount + " cached)"
-                            : "Offline sync ready (" + okCount + " files cached)";
+                            ? "Sync incomplete (" + okCount + "/" + totalCount + ")"
+                            : "Ready offline (" + okCount + " files cached)";
                         Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
                     }
                 });
@@ -494,7 +688,10 @@ public class MainActivity extends Activity {
             public void onAvailable(Network network) {
                 mainHandler.post(() -> {
                     updateOnlineIndicator();
-                    triggerSync(false, false);
+                    long lastSync = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong(KEY_LAST_SYNC, 0L);
+                    if (System.currentTimeMillis() - lastSync > AUTO_SYNC_INTERVAL_MS) {
+                        triggerSync(false, false);
+                    }
                 });
             }
 
@@ -521,6 +718,10 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (isFullscreen) {
+            setFullscreenMode(false);
+            return;
+        }
         if (errorOverlay.getVisibility() == View.VISIBLE) {
             hideErrorOverlay();
             if (webView.canGoBack()) {
